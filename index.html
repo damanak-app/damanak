@@ -1138,6 +1138,35 @@
       };
     }
 
+    // Merge any duplicate records sharing the same id (prevents PostgreSQL 21000 on upsert)
+    function dedupeById(list, fallbackPrefix = 'id', preserveImages = false) {
+      if (!Array.isArray(list)) return [];
+      const map = new Map();
+      for (const entry of list) {
+        if (!entry || typeof entry !== 'object') continue;
+        const id = String(entry.id || '').trim() || uid(fallbackPrefix);
+        const normalized = entry.id === id ? entry : { ...entry, id };
+        const existing = map.get(id);
+        if (!existing) {
+          map.set(id, normalized);
+          continue;
+        }
+        const existingTs = parseTimestampMs(existing.updatedAt || existing.createdAt);
+        const nextTs = parseTimestampMs(normalized.updatedAt || normalized.createdAt);
+        const winner = nextTs >= existingTs ? normalized : existing;
+        const loser = nextTs >= existingTs ? existing : normalized;
+        const merged = { ...loser, ...winner };
+        if (preserveImages) {
+          merged.imageData = winner.imageData || loser.imageData || '';
+          merged.invoiceImageData = winner.invoiceImageData || loser.invoiceImageData || '';
+          merged.imagePath = winner.imagePath || loser.imagePath || '';
+          merged.invoiceImagePath = winner.invoiceImagePath || loser.invoiceImagePath || '';
+        }
+        map.set(id, merged);
+      }
+      return Array.from(map.values());
+    }
+
     function normalizeState(raw) {
       const def = getDefaultState();
       if (!raw || typeof raw !== 'object') return def;
@@ -1147,11 +1176,19 @@
         lang: raw.lang === 'en' ? 'en' : 'ar',
         activeTab: ['home', 'vault', 'installments', 'settings'].includes(raw.activeTab) ? raw.activeTab : 'home',
         notificationLeadDays: [0, 1, 3, 7].includes(Number(raw.notificationLeadDays)) ? Number(raw.notificationLeadDays) : 1,
-        vaultItems: Array.isArray(raw.vaultItems) ? raw.vaultItems.map((it) => ({
-          ...it,
-          maintenanceLogs: Array.isArray(it.maintenanceLogs) ? it.maintenanceLogs : []
-        })) : def.vaultItems,
-        installments: Array.isArray(raw.installments) ? raw.installments : def.installments
+        vaultItems: Array.isArray(raw.vaultItems)
+          ? dedupeById(
+              raw.vaultItems
+                .filter((it) => it && typeof it === 'object')
+                .map((it) => ({
+                  ...it,
+                  maintenanceLogs: Array.isArray(it.maintenanceLogs) ? it.maintenanceLogs : []
+                })),
+              'v',
+              true
+            )
+          : def.vaultItems,
+        installments: Array.isArray(raw.installments) ? dedupeById(raw.installments, 'i', false) : def.installments
       };
     }
 
@@ -3101,21 +3138,25 @@
     function remapDemoIdsForCloud(items, insts, userId) {
       const prefix = String(userId || 'u').slice(0, 8);
       const idMap = {};
-      const safeItems = items.map((it) => {
-        if (/^demo-/i.test(it.id)) {
+      const mappedItems = (Array.isArray(items) ? items : []).map((it) => {
+        if (it && /^demo-/i.test(String(it.id || ''))) {
           const newId = `${prefix}-${it.id}`;
           idMap[it.id] = newId;
           return { ...it, id: newId };
         }
         return it;
       });
-      const safeInsts = insts.map((ins) => {
+      const mappedInsts = (Array.isArray(insts) ? insts : []).map((ins) => {
+        if (!ins) return ins;
         let newId = ins.id;
-        if (/^demo-/i.test(ins.id)) newId = `${prefix}-${ins.id}`;
+        if (/^demo-/i.test(String(ins.id || ''))) newId = `${prefix}-${ins.id}`;
         const linked = ins.vaultItemId && idMap[ins.vaultItemId] ? idMap[ins.vaultItemId] : ins.vaultItemId;
         return { ...ins, id: newId, vaultItemId: linked || '' };
       });
-      return { safeItems, safeInsts };
+      return {
+        safeItems: dedupeById(mappedItems, 'v', true),
+        safeInsts: dedupeById(mappedInsts, 'i', false)
+      };
     }
 
     async function uploadDataUrlIfNeeded(dataUrl, userId, itemId, slot, existingPath) {
@@ -3155,8 +3196,10 @@
         // 1. Remap demo-* IDs to user-scoped IDs so multiple accounts never collide
         const { safeItems, safeInsts } = remapDemoIdsForCloud(state.vaultItems, state.installments, cloudUser.id);
         const idsChanged =
-          safeItems.some((it, idx) => it.id !== state.vaultItems[idx].id) ||
-          safeInsts.some((ins, idx) => ins.id !== state.installments[idx].id || ins.vaultItemId !== state.installments[idx].vaultItemId);
+          safeItems.length !== state.vaultItems.length ||
+          safeInsts.length !== state.installments.length ||
+          safeItems.some((it, idx) => !state.vaultItems[idx] || it.id !== state.vaultItems[idx].id) ||
+          safeInsts.some((ins, idx) => !state.installments[idx] || ins.id !== state.installments[idx].id || ins.vaultItemId !== state.installments[idx].vaultItemId);
         if (idsChanged) {
           state.vaultItems = safeItems;
           state.installments = safeInsts;
@@ -3205,9 +3248,9 @@
             updated_at: it.updatedAt || new Date().toISOString()
           });
         }
-
-        if (vaultRows.length > 0) {
-          const { error: vUpErr } = await supabaseClient.from('vault_items').upsert(vaultRows, { onConflict: 'id' });
+        const uniqueVaultRows = Array.from(new Map(vaultRows.map((row) => [row.id, row])).values());
+        if (uniqueVaultRows.length > 0) {
+          const { error: vUpErr } = await supabaseClient.from('vault_items').upsert(uniqueVaultRows, { onConflict: 'id' });
           if (vUpErr) throw vUpErr;
         }
 
@@ -3227,9 +3270,9 @@
           notes: ins.notes || '',
           updated_at: ins.updatedAt || new Date().toISOString()
         }));
-
-        if (instRows.length > 0) {
-          const { error: iUpErr } = await supabaseClient.from('installments').upsert(instRows, { onConflict: 'id' });
+        const uniqueInstRows = Array.from(new Map(instRows.map((row) => [row.id, row])).values());
+        if (uniqueInstRows.length > 0) {
+          const { error: iUpErr } = await supabaseClient.from('installments').upsert(uniqueInstRows, { onConflict: 'id' });
           if (iUpErr) throw iUpErr;
         }
 
@@ -3486,14 +3529,26 @@
       if (!file) return;
       input.value = '';
       const reader = new FileReader();
+      reader.onerror = () => {
+        showToast(t('backup_import_err'), 'red');
+      };
       reader.onload = () => {
         try {
           const parsed = JSON.parse(String(reader.result || '{}'));
-          if (!Array.isArray(parsed.vaultItems) || !Array.isArray(parsed.installments)) {
-            throw new Error('Invalid shape');
+          if (!parsed || !Array.isArray(parsed.vaultItems) || !Array.isArray(parsed.installments)) {
+            throw new Error('Invalid backup structure');
           }
-          state.vaultItems = parsed.vaultItems;
-          state.installments = parsed.installments;
+          state.vaultItems = dedupeById(
+            parsed.vaultItems
+              .filter((it) => it && typeof it === 'object')
+              .map((it) => ({
+                ...it,
+                maintenanceLogs: Array.isArray(it.maintenanceLogs) ? it.maintenanceLogs : []
+              })),
+            'v',
+            true
+          );
+          state.installments = dedupeById(parsed.installments, 'i', false);
           deletedInstIds.clear();
           state.installments.forEach((ins) => bumpInstEditSeq(ins && ins.id));
           saveState();
