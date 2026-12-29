@@ -4,6 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0d9488" />
+  <meta name="description" content="احفظ شهادات الضمان وفواتير الشراء وتابع مواعيد الأقساط ومراكز الصيانة في مكان واحد مع المسح الذكي." />
+  <meta property="og:title" content="ضمانك — خزنة الضمانات والأقساط الذكية" />
+  <meta property="og:description" content="احفظ ضماناتك وفواتيرك وتابع مواعيد أقساطك في مكان واحد مع المسح الذكي بالذكاء الاصطناعي." />
+  <meta property="og:type" content="website" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="ضمانك" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
   <title>ضمانك — خزنة الضمانات والأقساط الذكية</title>
 
   <!-- Google Fonts: Cairo (Arabic) & Inter (English/Numbers) -->
@@ -3469,11 +3480,17 @@
         if ('serviceWorker' in navigator) {
           const reg = await navigator.serviceWorker.getRegistration();
           if (reg && typeof reg.showNotification === 'function') {
-            await reg.showNotification(title, { body, dir: state.lang === 'en' ? 'ltr' : 'rtl', tag: 'damanak-alert' });
+            await reg.showNotification(title, {
+              body,
+              icon: './icon.svg',
+              badge: './icon.svg',
+              dir: state.lang === 'en' ? 'ltr' : 'rtl',
+              tag: 'damanak-alert'
+            });
             return true;
           }
         }
-        new Notification(title, { body, dir: state.lang === 'en' ? 'ltr' : 'rtl' });
+        new Notification(title, { body, icon: './icon.svg', dir: state.lang === 'en' ? 'ltr' : 'rtl' });
         return true;
       } catch {
         return false;
@@ -3733,16 +3750,16 @@
       try {
         initDevMode();
         state = loadState();
-        updateOfflineBanner();
-        renderApp();
-
-        window.addEventListener('online', updateOfflineBanner);
-        window.addEventListener('offline', updateOfflineBanner);
-        document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible' && state && state.activeTab === 'settings') {
-            renderApp();
+        // Register lightweight network-first Service Worker for PWA install & Android notifications
+        try {
+          if (
+            'serviceWorker' in navigator &&
+            /^https?:$/i.test(window.location.protocol) &&
+            !/scf\.usercontent\.goog/i.test(window.location.hostname || '')
+          ) {
+            navigator.serviceWorker.register('./damanak-sw.js').catch(() => {});
           }
-        });
+        } catch {}
 
         setTimeout(() => { checkDueRemindersOnOpen(); }, 900);
         setTimeout(() => { initSupabaseClient(); }, 300);
